@@ -4,7 +4,7 @@ A DIY tachometer for a Mercedes-Benz W123 250 (inline-six, electronic ignition).
 
 It is built to be easy to copy: a handful of cheap parts on a breadboard and one Arduino sketch.
 
-![Breadboard layout](images/breadboard.png)
+![Breadboard layout](images/tachometer_breadboard.png)
 
 ## Features
 
@@ -38,7 +38,7 @@ It is built to be easy to copy: a handful of cheap parts on a breadboard and one
 
 ## Wiring
 
-![Schematic](images/schematic.png)
+![Schematic](images/tachometer_schematic.png)
 
 | From | To |
 |---|---|
