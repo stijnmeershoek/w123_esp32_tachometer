@@ -10,20 +10,21 @@
 #include <HT16K33.h>
 
 // ======================== SETTINGS ===============================
-const int      sdaPin        = 6;
-const int      sclPin        = 7;
-const int      tachPin       = 3;       // 4N35 Pin 5 (Collector)
-const float    pulsesPerRev  = 3.0f;    // 6-cyl, 4-stroke = 3 sparks/rev
-const int      windowPulses  = 6;       // 1 full firing cycle (2 crank revs)
+const int      sdaPin          = 6;
+const int      sclPin          = 7;
+const int      tachPin         = 3;       // 4N35 Pin 5 (Collector)
+const float    pulsesPerRev    = 3.0f;    // 6-cyl, 4-stroke = 3 sparks/rev
+const int      windowPulses    = 6;       // 1 full firing cycle (2 crank revs)
 
-const uint32_t gateFloorUs   = 3000;    // 333 Hz = 6,666 RPM ceiling
-const uint32_t maxFill       = 4;       // max consecutive missed pulses to interpolate
-const uint8_t  relockRejects = 8;       // consecutive rejections before relocking
-const uint32_t timeoutUs     = 800000;  // 0.8 s (~25 RPM) = engine stopped
+const uint32_t gateFloorUs     = 3000;    // 333 Hz = 6,666 RPM ceiling
+const uint32_t maxFill         = 4;       // max consecutive missed pulses to interpolate
+const uint8_t  relockRejects   = 8;       // consecutive rejections before relocking
+const uint32_t timeoutUs       = 800000;  // 0.8 s (~25 RPM) = engine stopped
 
-const uint32_t sampleMs      = 100;     // 10 Hz calculation + CSV log
-const uint32_t displayMs     = 250;     // 4 Hz display refresh
-const int      displayStep   = 5;       // display rounding step
+const uint32_t sampleMs        = 100;     // 10 Hz calculation + CSV log
+const uint32_t displayMs       = 250;     // 4 Hz display refresh
+const int      displayStep     = 5;       // display rounding step
+const float    displayEmaAlpha = 0.35f;   // 0.0-1.0 (lower = calmer needle, higher = faster response)
 // =================================================================
 
 HT16K33 display(0x70);
@@ -67,7 +68,7 @@ void IRAM_ATTR onTachPulse() {
     resetTracker(now);
   } else {
     uint32_t interval = now - lastPulse;
-    uint32_t gate = max(gateFloorUs, (expectedUs * 6) / 10);
+    uint32_t gate = max(gateFloorUs, (expectedUs * 78) / 100);
 
     if (interval < gate) {
       rejectedCount++;
@@ -230,6 +231,7 @@ void sampleAndLog() {
 void updateDisplay() {
   static bool blinkOn = false;
   static bool lastColon = false;
+  static float dispRpm = -1.0f; // < 0 means uninitialized (snap on first reading)
   static uint8_t dashes[4] = {HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS};
 
   blinkOn = !blinkOn;
@@ -240,11 +242,18 @@ void updateDisplay() {
   }
 
   if (gStopped) {
+    dispRpm = -1.0f;
     display.displayInt(0);
   } else if (!gHasRpm) {
+    dispRpm = -1.0f;
     display.display(dashes);
   } else {
-    display.displayInt((int)roundf(gRpm / displayStep) * displayStep);
+    if (dispRpm < 0.0f) {
+      dispRpm = gRpm; // snap immediately on startup instead of ramping from 0
+    } else {
+      dispRpm += displayEmaAlpha * (gRpm - dispRpm);
+    }
+    display.displayInt((int)roundf(dispRpm / displayStep) * displayStep);
   }
 }
 
