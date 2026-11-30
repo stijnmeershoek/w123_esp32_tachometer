@@ -1,175 +1,267 @@
 // ================================================================
 // Mercedes W123 250 (6-Cylinder) ESP32-C3 Super Mini Tachometer
-// Hardware: 4N35 Optocoupler on GPIO 3, external 5.1K pull-up to 3.3V
+// Hardware: 4N35 Optocoupler on GPIO 3, external 4.7K pull-up to 3.3V
 // Arduino IDE: set "USB CDC On Boot: Enabled" so Serial works over USB.
 // Display: 4-digit 7-segment HT16K33 on I2C, SDA = GPIO 6, SCL = GPIO 7.
 // Library: "HT16K33" by Rob Tillaart (Arduino Library Manager).
-//
-// Method (useTrimmedMean = true): trimmed mean of the last numSamples pulse
-// intervals. Sort them, throw away 1/trimDivisor at the low end and the same
-// at the high end, average the middle. Outliers (stray noise pulses) land at
-// the ends and are discarded; the average of the middle smooths out
-// cylinder-to-cylinder differences. No thresholds to tune.
-//
-// Method (useTrimmedMean = false): no filtering, only the newest interval.
 // ================================================================
 
 #include <Wire.h>
 #include <HT16K33.h>
 
-// ======================== FILTER SETTINGS ========================
-// true  = trimmed mean (settings below)
-// false = raw reading from the newest pulse interval only
-const bool useTrimmedMean = true;
+// ======================== SETTINGS ===============================
+const int      sdaPin        = 6;
+const int      sclPin        = 7;
+const int      tachPin       = 3;       // 4N35 Pin 5 (Collector)
+const float    pulsesPerRev  = 3.0f;    // 6-cyl, 4-stroke = 3 sparks/rev
+const int      windowPulses  = 6;       // 1 full firing cycle (2 crank revs)
 
-// Number of recent intervals in the window. More = steadier but slower.
-const int numSamples = 12;
+const uint32_t gateFloorUs   = 3000;    // 333 Hz = 6,666 RPM ceiling
+const uint32_t maxFill       = 4;       // max consecutive missed pulses to interpolate
+const uint8_t  relockRejects = 8;       // consecutive rejections before relocking
+const uint32_t timeoutUs     = 800000;  // 0.8 s (~25 RPM) = engine stopped
 
-// Fraction dropped from EACH end: 3 = a third, 4 = a fourth.
-// 0 = drop nothing (plain average). 1 and 2 are not allowed.
-const int trimDivisor = 4;
-
+const uint32_t sampleMs      = 100;     // 10 Hz calculation + CSV log
+const uint32_t displayMs     = 250;     // 4 Hz display refresh
+const int      displayStep   = 5;       // display rounding step
 // =================================================================
 
-// Intervals needed before showing RPM (trimmed mean only): a full window,
-// so the first reading is filtered as well as every later one.
-const int minSamples = numSamples;
+HT16K33 display(0x70);
 
-const int sdaPin = 6;
-const int sclPin = 7;
+const int ringSize = 16;                // power of 2
+const int ringMask = ringSize - 1;
 
-HT16K33 display(0x70);   // I2C address with A0, A1, A2 pads open
-
-const int tachPin = 3;            // Connected to 4N35 Pin 5 (Collector)
-const float pulsesPerRev = 3.0;   // 6-cylinder, 4-stroke = 3 sparks per crank revolution
-
-// Ignore pulses closer together than this (glitches).
-// 3,000 us = 333 Hz = ~6,666 RPM, above the W123 redline.
-const unsigned long debounceUs = 3000;
-
-// Engine counts as stopped if no pulse for this long (0.5 s).
-const unsigned long timeoutUs = 500000;
-
-// Round the displayed RPM to this step (hides 583 vs 584 flicker).
-const int displayStep = 5;
-
-volatile unsigned long intervals[numSamples] = {0};
-volatile int sampleIndex = 0;
-volatile unsigned long lastPulseTime = 0;   // 0 = no baseline yet
+// Guarded exclusively by `mux` critical sections
+uint32_t ts[ringSize]   = {0};
+int      head           = 0;
+int      tsCount        = 0;
+uint32_t lastPulse      = 0;
+uint32_t expectedUs     = 0;            // 0 = unlocked
+uint32_t candidateUs    = 0;            // 0 = no candidate interval yet
+uint8_t  rejectStreak   = 0;
+uint32_t rejectedCount  = 0;
+uint32_t filledCount    = 0;
 
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
+static inline void IRAM_ATTR pushTs(uint32_t t) {
+  head = (head + 1) & ringMask;
+  ts[head] = t;
+  if (tsCount < ringSize) tsCount++;
+}
+
+static inline void IRAM_ATTR resetTracker(uint32_t t) {
+  tsCount = 0;
+  expectedUs = 0;
+  candidateUs = 0;
+  rejectStreak = 0;
+  pushTs(t);
+  lastPulse = t;
+}
+
 void IRAM_ATTR onTachPulse() {
-  unsigned long now = micros();
+  uint32_t now = (uint32_t)micros();
 
   portENTER_CRITICAL_ISR(&mux);
-  if (lastPulseTime == 0) {
-    // First pulse after start/reset: baseline only, no interval yet
-    lastPulseTime = (now != 0) ? now : 1;
+  if (tsCount == 0) {
+    resetTracker(now);
   } else {
-    unsigned long interval = now - lastPulseTime;
-    if (interval > debounceUs) {
-      intervals[sampleIndex] = interval;
-      sampleIndex = (sampleIndex + 1) % numSamples;
-      lastPulseTime = now;
+    uint32_t interval = now - lastPulse;
+    uint32_t gate = max(gateFloorUs, (expectedUs * 6) / 10);
+
+    if (interval < gate) {
+      rejectedCount++;
+      if (++rejectStreak >= relockRejects) {
+        tsCount = 0;
+        expectedUs = 0;
+        candidateUs = 0;
+        rejectStreak = 0;
+      }
+    } else if (interval > timeoutUs) {
+      resetTracker(now);
+    } else if (expectedUs == 0) {
+      // Startup lock-on: require 2 consecutive intervals within +/-25%
+      rejectStreak = 0;
+      if (candidateUs == 0) {
+        candidateUs = interval;
+        pushTs(now);
+      } else {
+        uint32_t diff = (interval > candidateUs) ? (interval - candidateUs) : (candidateUs - interval);
+        if (diff * 4 <= candidateUs) {
+          pushTs(now);
+          expectedUs = (candidateUs + interval) / 2;
+        } else {
+          // Discard prior bounce; make this interval the new candidate
+          tsCount = 0;
+          pushTs(lastPulse);
+          pushTs(now);
+          candidateUs = interval;
+        }
+      }
+      lastPulse = now;
+    } else {
+      rejectStreak = 0;
+      uint32_t n = max(1u, (interval * 10 + expectedUs * 4) / (expectedUs * 10));
+
+      if (n > maxFill) {
+        resetTracker(now);
+      } else {
+        for (uint32_t k = 1; k < n; k++) {
+          pushTs(lastPulse + (uint32_t)(((uint64_t)interval * k) / n));
+          filledCount++;
+        }
+        pushTs(now);
+
+        int span = min(tsCount - 1, windowPulses);
+        if (span >= 1) {
+          expectedUs = (ts[head] - ts[(head - span) & ringMask]) / (uint32_t)span;
+        }
+        lastPulse = now;
+      }
     }
   }
   portEXIT_CRITICAL_ISR(&mux);
 }
 
-void showRpm(int rpm) {
-  display.displayInt(rpm);     // right-aligned, no leading zeros
-}
+static bool  gStopped = true;
+static bool  gHasRpm  = false;
+static float gRpm     = 0.0f;
 
-void showDashes() {
-  uint8_t dashes[4] = {HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS};
-  display.display(dashes);
-}
+uint32_t nextSampleMs  = 0;
+uint32_t nextDisplayMs = 0;
 
 void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
 
-  Wire.begin(sdaPin, sclPin);  // must come before display.begin()
+  Wire.begin(sdaPin, sclPin);
   if (!display.begin()) Serial.println("Display not found");
-  display.setBrightness(15);   // 0 (dim) to 15 (bright)
-  display.displayColon(false); // make sure the colon is off
+  display.setBrightness(15);
+  display.displayColon(false);
 
-  // Internal pull-up stays on, in parallel with the external 5.1K.
-  pinMode(tachPin, INPUT_PULLUP);
-
-  // Trigger when the 4N35 pulls GPIO 3 to GND
+  pinMode(tachPin, INPUT);
   attachInterrupt(digitalPinToInterrupt(tachPin), onTachPulse, FALLING);
 
-  Serial.println("Mercedes W123 250 Tachometer Ready...");
+  Serial.println("# Mercedes W123 250 Tachometer Ready...");
+  Serial.println("ms,rpm,raw_rpm,rejected,filled,min_us,max_us");
+
+  nextSampleMs  = millis() + sampleMs;
+  nextDisplayMs = millis() + displayMs;
 }
 
-void loop() {
-  delay(250);  // Refresh 4 times per second
-
-  unsigned long buf[numSamples];
-  unsigned long newest = 0;
-  int valid = 0;
-  bool stopped;
+void sampleAndLog() {
+  uint32_t t[ringSize];
+  int h = 0, cnt = 0;
+  uint32_t rej, fil;
+  bool stopped, locked;
 
   portENTER_CRITICAL(&mux);
-  stopped = (lastPulseTime == 0) || ((micros() - lastPulseTime) > timeoutUs);
+  stopped = (tsCount == 0) || (((uint32_t)micros() - lastPulse) > timeoutUs);
+  rej = rejectedCount;  rejectedCount = 0;
+  fil = filledCount;    filledCount = 0;
   if (stopped) {
-    // Reset so the next start begins fresh
-    for (int i = 0; i < numSamples; i++) intervals[i] = 0;
-    sampleIndex = 0;
-    lastPulseTime = 0;
+    tsCount = 0;
+    head = 0;
+    lastPulse = 0;
+    expectedUs = 0;
+    candidateUs = 0;
+    rejectStreak = 0;
   } else {
-    for (int i = 0; i < numSamples; i++) {
-      if (intervals[i] > 0) buf[valid++] = intervals[i];
-    }
-    // The newest interval sits just before the next write position
-    newest = intervals[(sampleIndex + numSamples - 1) % numSamples];
+    h = head;
+    cnt = tsCount;
+    locked = (expectedUs > 0);
+    for (int i = 0; i < ringSize; i++) t[i] = ts[i];
   }
   portEXIT_CRITICAL(&mux);
 
-  static bool blinkOn = false;
-  blinkOn = !blinkOn;                        // flips every pass (250 ms)
-  display.displayColon(stopped && blinkOn);  // blink = waiting, off = pulses
+  uint32_t ms = millis();
+  gStopped = stopped;
+  gHasRpm  = false;
 
   if (stopped) {
-    Serial.println("Frequency: 0.0 Hz | RPM: 0");
-    showRpm(0);
-    return;
-  }
-  const int needed = useTrimmedMean ? minSamples : 1;
-  if (valid < needed) {
-    Serial.println("Frequency: -- | RPM: -- (collecting)");
-    showDashes();
+    gRpm = 0.0f;
+    Serial.printf("%lu,0.0,0.0,%lu,%lu,,\n", (unsigned long)ms, (unsigned long)rej, (unsigned long)fil);
     return;
   }
 
-  float avgInterval;
-  if (useTrimmedMean) {
-    // Sort the window (insertion sort)
-    for (int i = 1; i < valid; i++) {
-      unsigned long key = buf[i];
-      int j = i - 1;
-      while (j >= 0 && buf[j] > key) {
-        buf[j + 1] = buf[j];
-        j--;
+  float rawRpm = 0.0f;
+  bool haveRaw = (cnt >= 2);
+  if (haveRaw) {
+    uint32_t last = t[h] - t[(h - 1) & ringMask];
+    if (last > 0) rawRpm = 60000000.0f / ((float)last * pulsesPerRev);
+    else haveRaw = false;
+  }
+
+  bool haveSpan = (cnt >= windowPulses + 1);
+  float spanRpm = 0.0f;
+  uint32_t minI = 0xFFFFFFFFu, maxI = 0;
+  if (haveSpan) {
+    uint32_t span = t[h] - t[(h - windowPulses) & ringMask];
+    if (span > 0) {
+      spanRpm = ((float)windowPulses * 60000000.0f) / ((float)span * pulsesPerRev);
+      for (int k = 0; k < windowPulses; k++) {
+        uint32_t iv = t[(h - k) & ringMask] - t[(h - k - 1) & ringMask];
+        if (iv < minI) minI = iv;
+        if (iv > maxI) maxI = iv;
       }
-      buf[j + 1] = key;
+    } else {
+      haveSpan = false;
     }
-
-    // Trimmed mean: drop the lowest and highest part, average the middle
-    int trim = (trimDivisor > 0) ? valid / trimDivisor : 0;
-    unsigned long sum = 0;
-    for (int i = trim; i < valid - trim; i++) sum += buf[i];
-    avgInterval = (float)sum / (float)(valid - 2 * trim);
-  } else {
-    avgInterval = (float)newest;
   }
 
-  float hz = 1000000.0f / avgInterval;
-  float rpmExact = hz * 60.0f / pulsesPerRev;
-  int rpm = (int)roundf(rpmExact / displayStep) * displayStep;
+  // Only show RPM on the gauge once locked onto a valid interval
+  if (locked && cnt >= 2) {
+    int avail = min(cnt - 1, windowPulses);
+    uint32_t s = t[h] - t[(h - avail) & ringMask];
+    if (s > 0) {
+      gHasRpm = true;
+      gRpm = ((float)avail * 60000000.0f) / ((float)s * pulsesPerRev);
+    }
+  }
 
-  Serial.printf("Frequency: %.1f Hz | RPM: %d\n", hz, rpm);
-  showRpm(rpm);
+  Serial.printf("%lu,", (unsigned long)ms);
+  if (haveSpan) Serial.printf("%.1f,", spanRpm); else Serial.print(",");
+  if (haveRaw)  Serial.printf("%.1f,", rawRpm);  else Serial.print(",");
+  Serial.printf("%lu,%lu,", (unsigned long)rej, (unsigned long)fil);
+  if (haveSpan) Serial.printf("%lu,%lu\n", (unsigned long)minI, (unsigned long)maxI);
+  else Serial.println(",");
+}
+
+void updateDisplay() {
+  static bool blinkOn = false;
+  static bool lastColon = false;
+  static const uint8_t dashes[4] = {HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS};
+
+  blinkOn = !blinkOn;
+  bool wantColon = gStopped && blinkOn;
+  if (wantColon != lastColon) {
+    display.displayColon(wantColon);
+    lastColon = wantColon;
+  }
+
+  if (gStopped) {
+    display.displayInt(0);
+  } else if (!gHasRpm) {
+    display.display(dashes);
+  } else {
+    display.displayInt((int)roundf(gRpm / displayStep) * displayStep);
+  }
+}
+
+void loop() {
+  uint32_t nowMs = millis();
+
+  if ((int32_t)(nowMs - nextSampleMs) >= 0) {
+    nextSampleMs += sampleMs;
+    if ((int32_t)(nowMs - nextSampleMs) >= 0) nextSampleMs = nowMs + sampleMs;
+    sampleAndLog();
+  }
+
+  if ((int32_t)(nowMs - nextDisplayMs) >= 0) {
+    nextDisplayMs += displayMs;
+    if ((int32_t)(nowMs - nextDisplayMs) >= 0) nextDisplayMs = nowMs + displayMs;
+    updateDisplay();
+  }
+
+  delay(1);
 }

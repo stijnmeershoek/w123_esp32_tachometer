@@ -1,38 +1,46 @@
 # W123 ESP32 Tachometer
 
-A DIY tachometer for a Mercedes-Benz W123 250 (inline-six, electronic ignition). An ESP32-C3 Super Mini reads the ignition module's tach signal through a 4N35 optocoupler, filters it, and shows engine speed on a 4-digit display. It also prints frequency and RPM over USB serial, so you can log it on a laptop while tuning.
+A DIY digital tachometer for a Mercedes-Benz W123 250 (M123 inline-six, electronic transistorized ignition). An ESP32-C3 Super Mini reads the ignition module's tach signal through a 4N35 optocoupler, filters ignition noise in software, and displays engine speed on a 4-digit 7-segment display. It also streams CSV telemetry over USB serial at 10 Hz so you can log and analyze engine behavior on a laptop while tuning.
 
-It is built to be easy to copy: a handful of cheap parts on a breadboard and one Arduino sketch.
+It is built to be easy to copy: a handful of cheap parts on a breadboard and a single Arduino sketch.
 
 ![Breadboard layout](images/tachometer_breadboard.png)
 
 ## Features
 
-- Reads a 12 V tach signal safely: optocoupler input stage, 3.3 V logic on the ESP32.
-- Interrupt-driven timing in microseconds, no polling.
-- Noise tolerant: a trimmed mean over the last 12 pulse intervals ignores stray pulses but still averages out cylinder-to-cylinder differences.
-- 4-digit display with RPM rounded to the nearest 5. It shows dashes while collecting the first readings and a blinking colon when no pulses arrive.
-- Serial output at 115200 baud, and it keeps running with no computer attached.
-- Every filter setting is a constant at the top of the sketch.
+* **Optically isolated input:** Reads a 12 V tach signal safely through a 4N35 optocoupler with 3.3 V logic on the ESP32.
+* **Interrupt-driven timing:** Measures pulse timestamps in microseconds using hardware interrupts—no polling.
+* **Software noise & misfire handling (no input capacitors needed):**
+  * **Adaptive blanking gate:** Ignores ignition coil ringing arriving closer than 60% of the expected spark period.
+  * **Startup lock validation:** Requires two consecutive intervals within ±25% before locking on, preventing key-on switch bounce from poisoning the baseline.
+  * **Missed-pulse recovery:** Interpolates dropped pulses (up to 4× the expected period) so occasional misfires don't cause false RPM dips.
+  * **6-pulse firing-cycle window:** Averages across one full engine cycle (every cylinder once) so cylinder-to-cylinder firing differences cancel out cleanly.
+* **Clear 4-digit readout:** Refreshed at 4 Hz with RPM rounded to the nearest 5. Shows `- - - -` while locking onto the signal and `0` with a blinking colon when the engine is stopped.
+* **10 Hz CSV telemetry:** Logs RPM, raw interval RPM, rejected noise counts, and recovered pulses at 115200 baud, while running completely standalone with no computer attached.
+* **Configurable:** Every pin, timing, and filter threshold is a constant at the top of the sketch.
 
 ## How it works
 
-1. The ignition module outputs one pulse per spark, a 12 V square wave on its tach pin. A six-cylinder four-stroke engine sparks three times per crank revolution, so **RPM = frequency × 60 ÷ 3 = frequency × 20**.
-2. The pulse drives the LED inside the 4N35 through R1 (about 5 mA). D1 protects that LED against reverse voltage.
-3. The 4N35's phototransistor pulls GPIO 3 to ground on every pulse, and R3 pulls it back up to 3.3 V.
-4. A falling-edge interrupt stores the time between pulses. A pulse closer than 3 ms to the previous one is ignored as noise.
-5. Four times a second the sketch takes the last 12 intervals, sorts them, drops the shortest 3 and longest 3, and averages the middle 6. For a six-cylinder engine that is one full engine cycle. The result is converted to RPM.
+1. **Ignition signal:** The W123 ignition module outputs one 12 V square-wave pulse per spark on its tach pin. A six-cylinder, four-stroke engine sparks three times per crank revolution, so `RPM = (frequency × 60) ÷ 3 = frequency × 20`.
+2. **Optocoupler stage:** Each pulse drives the LED inside the 4N35 through R1 (~5 mA). D1 protects the LED against reverse-voltage spikes.
+3. **3.3 V logic:** The 4N35's phototransistor pulls GPIO 3 to GND on every pulse, and R3 pulls it back up to 3.3 V.
+4. **ISR pulse tracker:** A falling-edge interrupt records timestamps in microseconds:
+   * **Lock-on:** At startup, it waits for two consecutive intervals that match within ±25% (ignoring anything shorter than `gateFloorUs`, default 3,000 µs).
+   * **Blanking gate:** Once locked, any pulse arriving sooner than 60% of the expected period is rejected as coil ringing.
+   * **Gap recovery:** If a pulse arrives ~2× to 4× late, evenly spaced synthetic timestamps are inserted so the rolling window stays accurate.
+   * **Cycle averaging:** Each valid pulse updates the expected period across up to 6 intervals (one complete firing cycle).
+5. **Output:** Ten times a second (`10 Hz`) the sketch computes the 6-pulse-span RPM and prints a CSV row over USB Serial. Four times a second (`4 Hz`) it updates the HT16K33 display.
 
 ## Parts
 
 | Qty | Part | Notes |
-|---|---|---|
-| 1 | ESP32-C3 Super Mini | Any ESP32 works if you change the pin numbers in the sketch |
+| --- | --- | --- |
+| 1 | ESP32-C3 Super Mini | Any ESP32 works if you adjust the pin constants in the sketch |
 | 1 | 4N35 optocoupler | DIP-6 |
-| 1 | R1, 2.2 kΩ resistor | 1/4 W. About 5 mA into the 4N35 LED at 12 V. 2 kΩ works too |
-| 1 | R3, 4.7 kΩ resistor | Pull-up from GPIO 3 to 3V3. 5.1 kΩ works too |
-| 1 | D1, 1N4007 diode | Any general-purpose diode will do |
-| 1 | 4-digit display on an HT16K33 I2C backpack | Address 0x70 (the default, with the A0–A2 pads open) |
+| 1 | R1, 2.2 kΩ resistor | 1/4 W (~5 mA into the 4N35 LED at 12 V; 2 kΩ also works) |
+| 1 | R3, 4.7 kΩ resistor | Pull-up from GPIO 3 to 3V3 (5.1 kΩ also works) |
+| 1 | D1, 1N4007 diode | Reverse-polarity protection across the 4N35 LED |
+| 1 | 4-digit 7-segment display with HT16K33 I2C backpack | Default address `0x70` (A0–A2 pads open) |
 | 1 | 2-pin screw terminal | Optional, for the two car wires |
 | – | Breadboard and jumper wires | |
 
@@ -41,17 +49,17 @@ It is built to be easy to copy: a handful of cheap parts on a breadboard and one
 ![Schematic](images/tachometer_schematic.png)
 
 | From | To |
-|---|---|
-| Car TACH signal | R1 (2.2 kΩ), then 4N35 pin 1 |
-| Car ground | 4N35 pin 2 |
-| D1 | Across 4N35 pins 1 and 2, band (cathode) on the pin 1 side |
-| 4N35 pin 5 (collector) | ESP32 GPIO 3, and R3 (4.7 kΩ) to ESP32 3V3 |
-| 4N35 pin 4 (emitter) | ESP32 GND |
+| --- | --- |
+| Car TACH signal | R1 (2.2 kΩ), then 4N35 pin 1 (Anode) |
+| Car ground | 4N35 pin 2 (Cathode) |
+| D1 (1N4007) | Across 4N35 pins 1 and 2, band (cathode) on the pin 1 side |
+| 4N35 pin 5 (Collector) | ESP32 GPIO 3, and R3 (4.7 kΩ) to ESP32 3V3 |
+| 4N35 pin 4 (Emitter) | ESP32 GND |
 | 4N35 pins 3 and 6 | Not connected |
-| Display + (VDD) | ESP32 3V3 |
-| Display − (GND) | ESP32 GND |
-| Display SDA (D) | ESP32 GPIO 6 |
-| Display SCL (C) | ESP32 GPIO 7 |
+| Display `+` (VDD) | ESP32 3V3 |
+| Display `−` (GND) | ESP32 GND |
+| Display `SDA` (D) | ESP32 GPIO 6 |
+| Display `SCL` (C) | ESP32 GPIO 7 |
 
 4N35 pinout, seen from above with the notch or dot at the top:
 
@@ -63,108 +71,130 @@ It is built to be easy to copy: a handful of cheap parts on a breadboard and one
         └──────┘
 ```
 
-Notes:
+### Important wiring notes
 
-- The car side (TACH, car ground, R1, D1, pins 1 and 2) shares no wire with the ESP32 side. Do not connect car ground to the ESP32's GND.
-- On the breadboard drawing the lower rails carry the car side (TACH on the + rail, car ground on the − rail). The upper rails are the ESP32's 3V3 and GND. Do not mix them up.
-- The display is powered from 3.3 V. If you want it brighter, `display.setBrightness()` goes from 0 to 15 (the sketch uses 15).
-- The drawings show Adafruit's 14-segment alphanumeric backpack as the display symbol. The sketch itself is written for a 4-digit 7-segment HT16K33 display.
+* **Keep grounds isolated:** The car side (TACH, car ground, R1, D1, 4N35 pins 1–2) shares **no wire** with the ESP32 side. Do not connect car ground to ESP32 GND, or you defeat the optocoupler isolation.
+* **Breadboard rails:** On the breadboard diagram, the lower rails carry the car side (`TACH` on `+`, car ground on `−`), and the upper rails carry the ESP32's `3V3` and `GND`. Do not mix them up.
+* **No filter capacitors:** Do not add a debounce capacitor across GPIO 3—the software adaptive gate handles ringing cleanly, and capacitive loading slows the 4N35 edges.
+* **Display brightness:** Powered from 3.3 V. Brightness is set to maximum (`15`, range `0–15`) via `display.setBrightness(15)` in `setup()`.
+* **Diagram symbol:** The Fritzing drawings depict Adafruit's 14-segment alphanumeric backpack as the display part, while the sketch is written for a standard 4-digit 7-segment HT16K33 display.
 
 ## Software setup
 
 1. Install the [Arduino IDE](https://www.arduino.cc/en/software).
-2. In Boards Manager, install **esp32 by Espressif Systems**.
-3. In Library Manager, install **HT16K33** by Rob Tillaart.
-4. Select Tools → Board → **ESP32C3 Dev Module**, and set Tools → **USB CDC On Boot: Enabled**. Without that setting nothing appears in the Serial Monitor.
+2. In **Boards Manager**, install **esp32 by Espressif Systems**.
+3. In **Library Manager**, install **HT16K33** by Rob Tillaart.
+4. Select **Tools → Board → ESP32C3 Dev Module**, and set **Tools → USB CDC On Boot: Enabled** (required for Serial Monitor output over native USB).
 5. Open `w123_esp32_tachometer/w123_esp32_tachometer.ino` and upload it.
 6. Open the Serial Monitor at **115200 baud**.
 
-If the board is not detected for upload, hold the BOOT button while plugging in the USB cable, then release it and select the new port.
+> **Tip:** If the ESP32-C3 does not show up as a serial port, hold the **BOOT** button while plugging in the USB cable, release it, and select the newly detected port.
 
-## Test it on the bench first
+## Bench test before installing
 
-Test the whole chain before connecting anything to the car. The ESP32 can generate its own test pulses.
+You can verify the entire circuit and firmware on your desk using the ESP32's built-in PWM generator before connecting anything to the car:
 
-1. Disconnect the car wires. Replace R1 with a 330 Ω resistor from **GPIO 5** to 4N35 pin 1, and connect 4N35 pin 2 to the ESP32's GND.
-2. Add this to the end of `setup()`. Use the core 3.x version if your Espressif core is 3.0 or newer, otherwise the 2.x version:
+1. Disconnect the car wires. Temporarily replace R1 with a **330 Ω** resistor from **GPIO 5** to 4N35 pin 1, and connect 4N35 pin 2 to **ESP32 GND**.
+2. Add the following snippet at the end of `setup()` (use the 3.x version for Espressif ESP32 core 3.0+, or 2.x for older cores):
 
-   ```cpp
-   // core 3.x
-   ledcAttach(5, 50, 12);   // pin, 50 Hz, 12-bit
-   ledcWrite(5, 2048);      // 50 % duty
+```cpp
+// ESP32 Arduino core 3.x
+ledcAttach(5, 50, 12);   // GPIO 5, 50 Hz, 12-bit resolution
+ledcWrite(5, 2048);      // 50% duty cycle
 
-   // core 2.x
-   ledcSetup(0, 50, 12);
-   ledcAttachPin(5, 0);
-   ledcWrite(0, 2048);
-   ```
+// ESP32 Arduino core 2.x
+ledcSetup(0, 50, 12);
+ledcAttachPin(5, 0);
+ledcWrite(0, 2048);
+```
 
-3. You should read about **50.0 Hz and 1000 RPM**. Change the frequency to 100 and it should read 2000 RPM. Then remove the test lines and restore R1.
+3. Upload and check the output: 50 Hz × 20 = **1000 RPM** on the display and `1000.0` in the Serial Monitor CSV log. Changing `50` to `100` should read **2000 RPM**.
+4. Remove the test lines and restore the 2.2 kΩ resistor (R1) before installing in the car.
 
-## Installing it in the car
+## Installing in the car
 
-- **Signal source:** use the tach output of the ignition control module (the TD or TACH terminal on a W123), not the raw coil terminal. The module's tach output is a conditioned 12 V pulse. The coil's primary side can spike to hundreds of volts, which this input stage is not designed for.
-- **Check the signal first.** With the engine running, a multimeter in Hz mode on the tach wire should read roughly RPM ÷ 20 on a six-cylinder engine (about 25–45 Hz at a normal idle). In DC mode the reading depends on the duty cycle, so it will not be a clean 12 V.
-- **Wires to the car:** only the TACH wire and a chassis ground.
-- **Power:** the schematic does not include a supply. The simplest option is a decent 12 V to 5 V USB car adapter into the board's USB-C port. Do not feed 12 V to the board.
+* **Signal source:** Connect to the tach output of the ignition control module (the `TD` or `TACH` diagnostic terminal on a W123), **never** the ignition coil primary (`-` / `1`) terminal. The module outputs a conditioned 12 V square wave, whereas the coil primary spikes to hundreds of volts.
+* **Verify with a multimeter first:** With the engine idling, a multimeter in `Hz` mode between the tach terminal and chassis ground should read roughly **RPM ÷ 20** (~35–45 Hz at normal idle). In DC volts mode, the reading depends on dwell/duty cycle and will read lower than 12 V.
+* **Car connections:** Only two wires go to the car—`TACH` and chassis ground.
+* **Powering the ESP32:** Feed 5 V into the Super Mini's USB-C port using a quality 12 V-to-5 V automotive USB adapter. Do not feed 12 V directly to any pin on the board.
 
-## What the display shows
+## Display states
 
 | Display | Meaning |
-|---|---|
-| `- - - -` | Collecting the first 12 pulse intervals (about half a second at idle) |
-| Number | RPM, rounded to the nearest 5 |
-| `0` with a blinking colon | No pulses for 0.5 s: engine off or no signal |
+| --- | --- |
+| `- - - -` | Waiting to lock onto two consistent spark intervals |
+| Number (e.g. `800`) | Engine RPM, rounded to the nearest `5` (shows partial average immediately upon lock, then full 6-pulse cycle average) |
+| `0` + blinking colon | No pulses received for `0.8 s` (engine stopped or no signal) |
 
-The Serial Monitor prints a line four times a second:
+## Serial CSV telemetry
 
+The Serial Monitor outputs CSV rows at **10 Hz** (`115200` baud) so you can log runs directly to a `.csv` file:
+
+```text
+ms,rpm,raw_rpm,rejected,filled,min_us,max_us
+1420,812.4,815.2,0,0,24530,24710
 ```
-Frequency: 31.2 Hz | RPM: 625
-```
+
+| Column | Description |
+| --- | --- |
+| `ms` | Milliseconds since boot |
+| `rpm` | 6-pulse firing-cycle RPM (`0.1` resolution; blank while collecting the first 6 intervals) |
+| `raw_rpm` | Instantaneous RPM from the single newest interval (useful for comparing against the 6-pulse average) |
+| `rejected` | Noise/ringing pulses blocked by the adaptive gate since the previous row |
+| `filled` | Missed pulses interpolated since the previous row |
+| `min_us`, `max_us` | Shortest and longest spark intervals (µs) within the current 6-pulse window |
 
 ## Configuration
 
-These constants are at the top of the sketch.
+All tunable parameters are grouped under `SETTINGS` at the top of the sketch:
 
-| Setting | Default | What it does |
-|---|---|---|
-| `pulsesPerRev` | `3.0` | Ignition pulses per crank revolution, which is cylinders ÷ 2 for a four-stroke engine with one pulse per spark (4-cyl: 2, 6-cyl: 3, 8-cyl: 4) |
-| `useTrimmedMean` | `true` | `false` shows the newest interval only, with no filtering |
-| `numSamples` | `12` | Number of recent intervals in the window. More is steadier but slower |
-| `trimDivisor` | `4` | Fraction dropped from each end: 4 is a quarter, 3 is a third, 0 is a plain average. 1 and 2 are not allowed |
-| `displayStep` | `5` | Round the displayed RPM to this step. Use 1 for exact values |
-| `debounceUs` | `3000` | Ignore pulses closer together than this many microseconds |
-| `timeoutUs` | `500000` | No pulse for this long means the engine has stopped |
-| `sdaPin`, `sclPin` | `6`, `7` | I2C pins for the display |
+| Constant | Default | Description |
+| --- | --- | --- |
+| `pulsesPerRev` | `3.0f` | Sparks per crank revolution (`cylinders ÷ 2` for 4-stroke: `2.0` for 4-cyl, `3.0` for 6-cyl, `4.0` for 8-cyl) |
+| `windowPulses` | `6` | Intervals averaged per reading (`6` = one complete firing cycle on a 6-cylinder engine) |
+| `gateFloorUs` | `3000` | Absolute minimum pulse spacing in µs (`3000 µs` = 6,666 RPM ceiling), also used as the blanking floor before lock-on |
+| `maxFill` | `4` | Maximum consecutive missed pulses to interpolate before treating a gap as a restart |
+| `relockRejects` | `8` | Consecutive gate rejections before resetting and relocking onto the signal |
+| `timeoutUs` | `800000` | Timeout in µs (`0.8 s` ≈ 25 RPM) before declaring the engine stopped |
+| `sampleMs` | `100` | RPM calculation and CSV log interval (`100 ms` = 10 Hz) |
+| `displayMs` | `250` | Display refresh interval (`250 ms` = 4 Hz) |
+| `displayStep` | `5` | Rounding step for the 7-segment display (`1` = unrounded) |
+| `sdaPin`, `sclPin` | `6`, `7` | I2C pins for the HT16K33 display |
+| `tachPin` | `3` | GPIO connected to 4N35 pin 5 (Collector) |
 
-For other engines, keep `debounceUs` below the shortest real interval, which is `60,000,000 ÷ (max RPM × pulsesPerRev)` microseconds. For example, an eight-cylinder engine at 6000 RPM has 2500 µs between pulses, so 3000 would reject real pulses.
+> **Using on other engines:** Keep `gateFloorUs` below the shortest real spark interval at redline:
+>
+> `gateFloorUs < 60,000,000 ÷ (max RPM × pulsesPerRev)`
+>
+> For example, a V8 (`pulsesPerRev = 4.0`) at 6,000 RPM has 2,500 µs between sparks, so `3000` would reject real high-RPM pulses.
 
 ## Troubleshooting
 
-| Symptom | Check |
-|---|---|
-| Nothing in the Serial Monitor | USB CDC On Boot is Enabled, baud is 115200, press the board's reset button after opening the monitor, and use a data USB cable |
-| Always `0` | 4N35 pins 2, 4 and 5 (they are easy to swap), D1 orientation, and that the TACH wire actually carries a signal |
-| Reading far too high | Noise or a bad ground. Check the 4N35 wiring and the pull-up. A 100 nF capacitor on GPIO 3 made the reading **worse** in testing, so the final build has none |
-| Occasional jumps of a few hundred RPM | Raise `numSamples` (for example 16) with `trimDivisor` 4, or check for loose wires |
-| Display blank, and `Display not found` in the Serial Monitor | Wiring of SDA (GPIO 6) and SCL (GPIO 7), power, and the I2C address (0x70) |
+| Symptom | What to check |
+| --- | --- |
+| Nothing in Serial Monitor | Ensure **USB CDC On Boot: Enabled** is selected, baud rate is `115200`, press Reset after opening the monitor, and verify you are using a data-capable USB cable |
+| Stuck on `0` with blinking colon | Check 4N35 pinout (pins 2, 4, and 5 are easy to swap), D1 polarity, and verify the TACH wire has a pulsing signal |
+| Stuck on `- - - -` or erratic readings | Check the `rejected` column in the Serial Monitor. Verify car ground is connected to 4N35 pin 2, R3 (4.7 kΩ) is pulling GPIO 3 to 3V3, and no capacitor is fitted on GPIO 3 |
+| Non-zero `filled` counts at steady cruise | Weak optocoupler LED drive or loose tach connection—check R1 value and terminal connections |
+| Display blank (`Display not found` in Serial) | Check SDA (`GPIO 6`), SCL (`GPIO 7`), 3V3/GND power, and confirm the HT16K33 I2C address is `0x70` |
 
-## Accuracy
+## Calibration & accuracy
 
-The timing uses the ESP32's `micros()` clock, which is accurate to a few ppm, so the reading is limited by the `pulsesPerRev` value being right for your engine. It has not been checked against a reference tachometer; at idle it matched the expected engine speed. If you can, compare it with a timing light or an optical tach at idle and at 2,000–3,000 RPM. A fixed ratio between the two means the pulses-per-revolution value is wrong.
+Timing relies on the ESP32's crystal-controlled `micros()` clock (accurate to a few tens of ppm), so reading accuracy depends only on `pulsesPerRev` matching your ignition system. If you compare the readout against a timing light or optical tachometer at idle and at 2,500–3,000 RPM, any constant percentage offset indicates `pulsesPerRev` needs adjustment.
 
 ## Repository layout
 
-```
-w123_esp32_tachometer/   Arduino sketch
-images/                  Schematic and breadboard wiring images
+```text
+w123_esp32_tachometer/   Arduino sketch (.ino)
+images/                  Fritzing schematic and breadboard wiring diagrams
+README.md                Project documentation
 ```
 
 ## Disclaimer
 
-This project connects to a car's electrical system. Build and install it at your own risk. Check the signal with a multimeter before connecting anything, and disconnect the battery before working on the car's wiring.
+This project connects to a vehicle's electrical system. Build and install it at your own risk. Always verify signals with a multimeter before connecting hardware, and disconnect the battery before modifying vehicle wiring.
 
 ## Credits
 
-- [HT16K33 library](https://github.com/RobTillaart/HT16K33) by Rob Tillaart.
-- The wiring images were made with [Fritzing](https://fritzing.org). The ESP32-C3 Super Mini graphic in them comes from a Fritzing part by Peter Van Epp.
+* [HT16K33 library](https://github.com/RobTillaart/HT16K33) by Rob Tillaart.
+* Wiring diagrams created with [Fritzing](https://fritzing.org), using the ESP32-C3 Super Mini part by Peter Van Epp.
