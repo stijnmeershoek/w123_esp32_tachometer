@@ -101,7 +101,7 @@ void IRAM_ATTR onTachPulse() {
       lastPulse = now;
     } else {
       rejectStreak = 0;
-      uint32_t n = max(1u, (interval * 10 + expectedUs * 4) / (expectedUs * 10));
+      uint32_t n = max((uint32_t)1, (interval * 10 + expectedUs * 4) / (expectedUs * 10));
 
       if (n > maxFill) {
         resetTracker(now);
@@ -230,7 +230,7 @@ void sampleAndLog() {
 void updateDisplay() {
   static bool blinkOn = false;
   static bool lastColon = false;
-  static const uint8_t dashes[4] = {HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS};
+  static uint8_t dashes[4] = {HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS, HT16K33_MINUS};
 
   blinkOn = !blinkOn;
   bool wantColon = gStopped && blinkOn;
