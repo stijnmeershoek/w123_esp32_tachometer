@@ -1,8 +1,8 @@
 # W123 ESP32 Tachometer
 
-A DIY digital tachometer for a Mercedes-Benz W123 250 (M123 inline-six, electronic transistorized ignition). An ESP32-C3 Super Mini reads the ignition module's tach signal through a 4N35 optocoupler, reconstructs clean firing intervals in software, and displays engine speed on a 4-digit 7-segment display. It also streams CSV telemetry over USB serial at 10 Hz so you can log and analyze engine behavior on a laptop while tuning carburetors and ignition timing.
+A DIY digital tachometer for a Mercedes-Benz W123 250 (M123 inline-six, electronic transistorized ignition). An ESP32-C3 Super Mini reads the ignition module's tach signal through a 4N35 optocoupler, reconstructs clean firing intervals in software, and displays engine speed on a 4-digit 7-segment display. It also streams CSV telemetry over USB serial at 10 Hz so you can capture runs with CoolTerm and plot engine behavior on a laptop while tuning carburetors and ignition timing.
 
-It is built to be easy to copy: a handful of cheap parts on a breadboard and a single Arduino sketch.
+It is built to be easy to copy: a handful of cheap parts on a breadboard, a single Arduino sketch, and a small Python plotting script.
 
 ![Breadboard layout](images/tachometer_breadboard.png)
 
@@ -15,13 +15,13 @@ It is built to be easy to copy: a handful of cheap parts on a breadboard and a s
   * **Stateless Interval Coalescing:** Uses the 75th percentile of the last 12 raw intervals as a reference firing period, stitching split sub-intervals (caused by secondary ignition ringing/dwell edges) back into whole cylinder firing periods without maintaining any lock-on state that could false-lock onto half-RPM.
   * **Trimmed-mean cycle averaging:** Drops the shortest and longest reconstructed firing cycles and averages the remaining cycles across the 12-interval window, canceling cylinder-to-cylinder distributor cam-lobe variance with zero systematic offset.
 * **Smooth 4-digit readout:** Refreshed at 4 Hz with a display-only exponential moving average (EMA) and rounded to the nearest 5 RPM to keep idle readings steady without adding lag to the CSV log. Shows `- - - -` while filling the initial 12-interval buffer and `0` with a blinking colon when the engine is stopped.
-* **10 Hz CSV telemetry:** Logs unsmoothed RPM, raw instantaneous RPM, rejected sub-debounce glitch counts, and min/max raw intervals at 115200 baud, while running completely standalone with no computer attached.
+* **10 Hz CSV telemetry & plotting:** Logs unsmoothed RPM, raw instantaneous RPM, rejected sub-debounce glitch counts, and min/max raw intervals at 115200 baud (captured via CoolTerm) and visualizes runs with `plot_rpm.py`, while running completely standalone with no computer attached.
 * **Configurable:** Every pin, timing, smoothing, and filter threshold is a constant at the top of the sketch.
 
 ## How it works
 
 1. **Ignition signal:** The W123 ignition module outputs one 12 V square-wave pulse per spark on its tach pin. A six-cylinder, four-stroke engine sparks three times per crank revolution, so `RPM = (frequency × 60) ÷ 3 = frequency × 20`.
-2. **Optocoupler input stage:** Each pulse drives the LED inside the 4N35 directly through `R1` (`2.2 kΩ`), delivering ~5–6 mA on 12–14.4 V pulses so the phototransistor saturates cleanly. `D1` (`1N4007`) across pins 1 and 2 protects the LED against reverse-voltage spikes. *(No parallel `R2` resistor is used, as dividing the input puts the 4N35 LED near its conduction threshold and causes high-frequency oscillation.)*
+2. **Optocoupler input stage:** Each pulse drives the LED inside the 4N35 directly through `R1` (`2.2 kΩ`), delivering \~5–6 mA on 12–14.4 V pulses so the phototransistor saturates cleanly. `D1` (`1N4007`) across pins 1 and 2 protects the LED against reverse-voltage spikes. *(No parallel `R2` resistor is used, as dividing the input puts the 4N35 LED near its conduction threshold and causes high-frequency oscillation.)*
 3. **3.3 V logic:** The 4N35's phototransistor pulls GPIO 3 to GND on every pulse, and `R3` (`4.7 kΩ`) pulls it back up to 3.3 V.
 4. **Stateless ISR & interval coalescing:**
    * **Capture:** A falling-edge interrupt records raw microsecond deltas (`dt`) into a 16-entry ring buffer, rejecting only glitches shorter than `minPulseUs` (`2,500 µs`).
@@ -35,7 +35,7 @@ It is built to be easy to copy: a handful of cheap parts on a breadboard and a s
 | --- | --- | --- |
 | 1 | ESP32-C3 Super Mini | Any ESP32 works if you adjust the pin constants in the sketch |
 | 1 | 4N35 optocoupler | DIP-6 |
-| 1 | R1, 2.2 kΩ resistor | 1/4 W series current-limiting resistor (~5–6 mA into LED at 12–14.4 V) |
+| 1 | R1, 2.2 kΩ resistor | 1/4 W series current-limiting resistor (\~5–6 mA into LED at 12–14.4 V) |
 | 1 | R3, 4.7 kΩ resistor | Pull-up from GPIO 3 to 3V3 (5.1 kΩ also works) |
 | 1 | D1, 1N4007 diode | Reverse-polarity protection across the 4N35 LED |
 | 1 | 4-digit 7-segment display with HT16K33 I2C backpack | Default address `0x70` (A0–A2 pads open) |
@@ -84,7 +84,7 @@ It is built to be easy to copy: a handful of cheap parts on a breadboard and a s
 3. In **Library Manager**, install **HT16K33** by Rob Tillaart.
 4. Select **Tools → Board → ESP32C3 Dev Module**, and set **Tools → USB CDC On Boot: Enabled** (required for Serial Monitor output over native USB).
 5. Open `w123_esp32_tachometer/w123_esp32_tachometer.ino` and upload it.
-6. Open the Serial Monitor at **115200 baud**.
+6. Open the Serial Monitor (or [CoolTerm](https://freeware.the-meiers.org/)) at **115200 baud**.
 
 > **Tip:** If the ESP32-C3 does not show up as a serial port, hold the **BOOT** button while plugging in the USB cable, release it, and select the newly detected port.
 
@@ -112,7 +112,7 @@ ledcWrite(0, 2048);
 ## Installing in the car
 
 * **Signal source:** Connect to the tach output of the ignition control module (the `TD` or `TACH` diagnostic terminal on a W123), **never** the ignition coil primary (`-` / `1`) terminal. The module outputs a conditioned 12 V square wave, whereas the coil primary spikes to hundreds of volts.
-* **Verify with a multimeter first:** With the engine idling, a multimeter in `Hz` mode between the tach terminal and chassis ground should read roughly **RPM ÷ 20** (~28–45 Hz at normal idle). In DC volts mode, the reading depends on dwell/duty cycle and will read lower than 12 V.
+* **Verify with a multimeter first:** With the engine idling, a multimeter in `Hz` mode between the tach terminal and chassis ground should read roughly **RPM ÷ 20** (\~28–45 Hz at normal idle). In DC volts mode, the reading depends on dwell/duty cycle and will read lower than 12 V.
 * **Car connections:** Only two wires go to the car—`TACH` and chassis ground.
 * **Powering the ESP32:** Feed 5 V into the Super Mini's USB-C port using a quality 12 V-to-5 V automotive USB adapter. Do not feed 12 V directly to any pin on the board.
 
@@ -120,13 +120,13 @@ ledcWrite(0, 2048);
 
 | Display | Meaning |
 | --- | --- |
-| `- - - -` | Collecting the initial 12 spark intervals (~0.4 s at idle) |
+| `- - - -` | Collecting the initial 12 spark intervals (\~0.4 s at idle) |
 | Number (e.g. `580`) | Engine RPM, smoothed with the display EMA and rounded to the nearest `5` |
 | `0` + blinking colon | No pulses received for `0.8 s` (engine stopped or no signal) |
 
-## Serial CSV telemetry
+## Serial CSV telemetry & plotting
 
-The Serial Monitor outputs unsmoothed CSV rows at **10 Hz** (`115200` baud) so you can log runs directly to a `.csv` file:
+The microcontroller outputs unsmoothed CSV rows at **10 Hz** (`115200` baud) so you can capture runs directly to a `.csv` file:
 
 ```text
 ms,rpm,raw_rpm,rejected,min_us,max_us
@@ -141,6 +141,24 @@ ms,rpm,raw_rpm,rejected,min_us,max_us
 | `rejected` | Sub-debounce glitches (`< minPulseUs`) blocked in the ISR since the previous row |
 | `min_us`, `max_us` | Shortest and longest raw intervals (µs) within the current 12-interval window |
 
+### Capturing data with CoolTerm
+
+1. Open [CoolTerm](https://freeware.the-meiers.org/), select the ESP32 serial port, and set the baud rate to **115200**.
+2. Click **Connect**, then choose **Connection → Capture to Text/Binary File → Start...** and save the log with a `.csv` extension (e.g., `data_new_2.csv`).
+3. When finished, stop the capture and remove the `# Mercedes W123 250 Tachometer Ready...` banner line at the top if present so the CSV header (`ms,rpm,raw_rpm,rejected,min_us,max_us`) is on line 1.
+
+### Plotting logs with `plot_rpm.py`
+
+A Python plotting script (`plot_rpm.py`) is included in the repository root to inspect filtered `rpm` against `raw_rpm` and zoom into specific sections of a run with an interactive time-range slider:
+
+```bash
+pip install matplotlib
+python plot_rpm.py                  # reads data_new_2.csv by default
+python plot_rpm.py your_log.csv     # reads a custom CSV file
+```
+
+![Sample RPM plot](images/rpm_graph.png)
+
 ## Configuration
 
 All tunable parameters are grouped under `SETTINGS` at the top of the sketch:
@@ -150,7 +168,7 @@ All tunable parameters are grouped under `SETTINGS` at the top of the sketch:
 | `pulsesPerRev` | `3.0f` | Sparks per crank revolution (`cylinders ÷ 2` for 4-stroke: `2.0` for 4-cyl, `3.0` for 6-cyl, `4.0` for 8-cyl) |
 | `minPulseUs` | `2500` | Minimum pulse spacing in µs (`2500 µs` = 8,000 RPM ceiling on a 6-cylinder) |
 | `timeoutUs` | `800000` | Timeout in µs (`0.8 s` ≈ 25 RPM) before declaring the engine stopped |
-| `winIntervals` | `12` | Number of recent raw intervals analyzed per sample (~414 ms span at idle, ~60 ms at 4,000 RPM) |
+| `winIntervals` | `12` | Number of recent raw intervals analyzed per sample (\~414 ms span at idle, \~60 ms at 4,000 RPM) |
 | `sampleMs` | `100` | RPM calculation and CSV log interval (`100 ms` = 10 Hz) |
 | `displayMs` | `250` | Display refresh interval (`250 ms` = 4 Hz) |
 | `displayStep` | `5` | Rounding step for the 7-segment display (`1` = unrounded) |
@@ -181,7 +199,8 @@ Timing relies on the ESP32's crystal-controlled `micros()` clock (accurate to a 
 
 ```text
 w123_esp32_tachometer/   Arduino sketch (.ino)
-images/                  Fritzing schematic and breadboard wiring diagrams
+images/                  Fritzing schematic, breadboard diagram, and sample RPM plot (rpm_graph.png)
+plot_rpm.py              Interactive Matplotlib CSV plotter with time-range slider
 README.md                Project documentation
 ```
 
